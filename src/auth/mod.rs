@@ -1,0 +1,26 @@
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum AuthError {
+    #[error("missing authorization header")]
+    MissingHeader,
+
+    #[error("invalid token format")]
+    InvalidTokenFormat,
+
+    #[error("token validation failed: {0}")]
+    TokenValidation(String),
+
+    #[error("insufficient claims: missing {0}")]
+    InsufficientClaims(String),
+
+    #[error("OIDC error: {0}")]
+    Oidc(String),
+}
+
+pub mod jwt;
+pub mod middleware;
+pub mod oidc;
+
+pub use jwt::JwtValidator;
+pub use middleware::AuthState;

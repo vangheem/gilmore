@@ -1,0 +1,54 @@
+listen: "0.0.0.0:8080"
+
+# ---------------------------------------------------------------------------
+# Upstream services
+# Each service has openapi_url set so the federated engine loads their spec
+# at startup and automatically discovers routes + schema dependencies.
+# ---------------------------------------------------------------------------
+upstreams:
+  users-service:
+    url: "http://localhost:3001"
+    openapi_url: "http://localhost:3001/openapi.json"
+    timeout_ms: 5000
+
+  reviews-service:
+    url: "http://localhost:3002"
+    openapi_url: "http://localhost:3002/openapi.json"
+    timeout_ms: 5000
+
+  products-service:
+    url: "http://localhost:3003"
+    openapi_url: "http://localhost:3003/openapi.json"
+    timeout_ms: 5000
+
+# ---------------------------------------------------------------------------
+# Federated gateway configuration
+# Routes are NOT manually listed here — the gateway discovers them from the
+# OpenAPI specs above and handles cross-service $ref resolution automatically.
+#
+# Example request flow for GET /users/1:
+#   1. users-service GET /users/1   → { id: "1", name: "Isaac Newton" }
+#   2. reviews-service GET /users/1 → { reviews: [{ body: "...", product: { id: "1" } }] }
+#   3. Merged: { id, name, reviews: [{ body, product: { id: "1" } }] }
+#   4. For each review.product, products-service GET /products/1
+#      → { id: "1", name: "Principia Mathematica" }
+#   5. Final: { id, name, reviews: [{ body, product: { id, name } }] }
+# ---------------------------------------------------------------------------
+federated:
+  path_prefix: ""   # mount at root; routes like /users/{id}, /products/{id}
+  auth: none        # no auth required for federated routes (change to require_jwt if desired)
+
+# No explicit routes needed — federated engine handles everything.
+# You can still add explicit routes here for non-federated paths, e.g.:
+routes: []
+
+auth:
+  jwt:
+    secret: "change-me-in-production"
+    algorithm: "HS256"
+    issuer: "gilmore"
+    audience: "api"
+
+observability:
+  log_level: "info"
+  log_format: "pretty"

@@ -1,0 +1,90 @@
+# docker-compose.yaml
+# Spins up the three federated mock upstream services used by the federated gateway.
+#
+# Services mirror the blog post (https://nathanvangheem.com/posts/2021/04/19/federated-rest-api-gw.html):
+#   - users-service    (port 3001) — owns User schema (id, name)
+#   - reviews-service  (port 3002) — extends User with reviews; Product foreign-key
+#   - products-service (port 3003) — owns Product schema (id, name)
+#
+# Usage (mock upstreams only — run gilmore locally):
+#   docker compose up
+#   # then in another terminal:
+#   cargo run   # uses gilmore.yaml which points at localhost:3001-3003
+#
+# Usage (full stack — gilmore + upstreams all in Docker):
+#   docker compose --profile full up
+#   # gateway is exposed on http://localhost:8080
+
+services:
+  # ---------------------------------------------------------------------------
+  # Federated mock upstream services
+  # ---------------------------------------------------------------------------
+  users-service:
+    image: node:22-alpine
+    working_dir: /app
+    volumes:
+      - ./docker/mock-services/users.js:/app/users.js:ro
+    command: node users.js
+    environment:
+      PORT: "3001"
+    ports:
+      - "3001:3001"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3001/health || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  reviews-service:
+    image: node:22-alpine
+    working_dir: /app
+    volumes:
+      - ./docker/mock-services/reviews.js:/app/reviews.js:ro
+    command: node reviews.js
+    environment:
+      PORT: "3002"
+    ports:
+      - "3002:3002"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3002/health || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  products-service:
+    image: node:22-alpine
+    working_dir: /app
+    volumes:
+      - ./docker/mock-services/products.js:/app/products.js:ro
+    command: node products.js
+    environment:
+      PORT: "3003"
+    ports:
+      - "3003:3003"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3003/health || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  # ---------------------------------------------------------------------------
+  # gilmore gateway (only started with --profile full)
+  # ---------------------------------------------------------------------------
+  gilmore:
+    profiles: ["full"]
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    volumes:
+      - ./gilmore.docker.yaml:/app/gilmore.yaml:ro
+    environment:
+      GILMORE_CONFIG: /app/gilmore.yaml
+    ports:
+      - "8080:8080"
+    depends_on:
+      users-service:
+        condition: service_healthy
+      reviews-service:
+        condition: service_healthy
+      products-service:
+        condition: service_healthy

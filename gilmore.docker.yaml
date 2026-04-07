@@ -1,0 +1,39 @@
+# gilmore.docker.yaml
+# Use this config when running gilmore inside Docker Compose (--profile full).
+# Upstream URLs use Docker Compose service names instead of localhost.
+# Mounted into the gilmore container as /app/gilmore.yaml by docker-compose.yaml.
+
+listen: "0.0.0.0:8080"
+
+upstreams:
+  users-service:
+    url: "http://users-service:3001"
+    openapi_url: "http://users-service:3001/openapi.json"
+    timeout_ms: 5000
+
+  reviews-service:
+    url: "http://reviews-service:3002"
+    openapi_url: "http://reviews-service:3002/openapi.json"
+    timeout_ms: 5000
+
+  products-service:
+    url: "http://products-service:3003"
+    openapi_url: "http://products-service:3003/openapi.json"
+    timeout_ms: 5000
+
+federated:
+  path_prefix: ""
+  auth: none
+
+routes: []
+
+auth:
+  jwt:
+    secret: "change-me-in-production"
+    algorithm: "HS256"
+    issuer: "gilmore"
+    audience: "api"
+
+observability:
+  log_level: "info"
+  log_format: "pretty"
