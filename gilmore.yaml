@@ -49,6 +49,28 @@ auth:
     issuer: "gilmore"
     audience: "api"
 
+  # Alternatively, validate tokens via an OAuth2/OIDC server's well-known
+  # JWKS endpoint — no shared secret required.  The gateway fetches
+  # <issuer_url>/.well-known/openid-configuration at startup to discover
+  # the JWKS URI, downloads the public keys, and caches them.
+  # Keys are refreshed automatically when an unknown `kid` is encountered
+  # or after `cache_ttl_secs` seconds.
+  #
+  # When both `jwt` and `jwks` are configured, `jwks` takes precedence.
+  #
+  # jwks:
+  #   issuer_url: "https://auth.example.com"   # OIDC issuer base URL
+  #   audience: "api"                           # expected `aud` claim (optional)
+  #   issuer: "https://auth.example.com"        # expected `iss` claim; defaults to issuer_url
+  #   cache_ttl_secs: 300                       # how long to cache public keys (default: 300)
+
 observability:
   log_level: "info"
   log_format: "pretty"
+  metrics:
+    enabled: true
+    path: "/metrics"
+  tracing:
+    enabled: false
+    service_name: "gilmore"
+    otlp_endpoint: "http://localhost:4318/v1/traces"

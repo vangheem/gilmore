@@ -1,0 +1,67 @@
+// Grafana Alloy configuration for continuous profiling of the gilmore gateway.
+//
+// Pull mode: Alloy scrapes the gateway's Prometheus /metrics endpoint every 15s
+// and the pprof-format CPU profile from /debug/pprof/profile every 30s,
+// then forwards both to the Pyroscope server.
+//
+// The gateway exposes Prometheus metrics at /metrics (enabled in gilmore.yaml).
+// For CPU profiles we use the process_exporter / pprof scrape approach.
+
+// ---------------------------------------------------------------------------
+// Prometheus metrics scrape → forwarded to Pyroscope as metrics profile
+// ---------------------------------------------------------------------------
+prometheus.scrape "gilmore_metrics" {
+  targets = [
+    { __address__ = env("GATEWAY_URL") == "" ? "gilmore:8080" : env("GATEWAY_URL"), job = "gilmore" },
+  ]
+  scrape_interval = "15s"
+  metrics_path    = "/metrics"
+  forward_to      = [prometheus.remote_write.pyroscope.receiver]
+}
+
+prometheus.remote_write "pyroscope" {
+  endpoint {
+    url = (env("PYROSCOPE_URL") == "" ? "http://pyroscope:4040" : env("PYROSCOPE_URL")) + "/api/v1/push"
+  }
+}
+
+// ---------------------------------------------------------------------------
+// pprof CPU profiling — scrapes the gateway's /debug/pprof/profile endpoint
+// every 30 seconds (each scrape captures a 15s CPU profile).
+// ---------------------------------------------------------------------------
+pyroscope.scrape "gilmore_pprof" {
+  targets = [
+    {
+      __address__ = env("GATEWAY_URL") == "" ? "gilmore:8080" : env("GATEWAY_URL"),
+      service_name = "gilmore",
+    },
+  ]
+
+  scrape_interval = "30s"
+
+  profiling_config {
+    profile.process_cpu {
+      enabled = true
+      path    = "/debug/pprof/profile"
+      delta   = true
+    }
+    profile.memory {
+      enabled = true
+      path    = "/debug/pprof/heap"
+      delta   = false
+    }
+    profile.goroutine {
+      enabled = true
+      path    = "/debug/pprof/goroutine"
+      delta   = false
+    }
+  }
+
+  forward_to = [pyroscope.write.default.receiver]
+}
+
+pyroscope.write "default" {
+  endpoint {
+    url = env("PYROSCOPE_URL") == "" ? "http://pyroscope:4040" : env("PYROSCOPE_URL")
+  }
+}

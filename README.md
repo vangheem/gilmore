@@ -126,6 +126,33 @@ curl http://localhost:8080/products
 
 ---
 
+## E2E tests
+
+The repository includes a very small end-to-end suite that is intentionally kept out of the normal `make test` path.
+
+Run it with:
+
+```sh
+make test-e2e
+```
+
+What it does:
+
+- starts the existing Docker Compose full stack with `docker compose --profile full up --build -d`
+- waits for the gateway health endpoint on `http://127.0.0.1:8080/health`
+- runs the ignored Rust test target in `tests/e2e_tests.rs`
+- tears the stack down automatically when finished
+
+The suite makes real HTTP assertions against the running gateway, including health, a federated user lookup, and a 404 path check.
+
+If needed, point the tests at a different gateway with `GILMORE_E2E_BASE_URL`:
+
+```sh
+GILMORE_E2E_BASE_URL=http://127.0.0.1:8081 cargo test --test e2e_tests -- --ignored
+```
+
+---
+
 ## Configuration
 
 ### `gilmore.yaml` (federated mode)
@@ -158,6 +185,27 @@ Any upstream with `openapi_url` set automatically participates in federated reso
 ### `gilmore.docker.yaml`
 
 Same configuration with Docker service-name URLs (`http://users-service:3001`), used when running the full stack with `--profile full`.
+
+### Observability
+
+Prometheus metrics are optional and exposed on a configurable path when `observability.metrics.enabled` is `true`.
+
+OTel tracing is optional and enabled with `observability.tracing.enabled`. When enabled, Gilmore exports spans to the configured OTLP HTTP endpoint and propagates W3C trace context to upstream services.
+
+```yaml
+observability:
+  log_level: "info"
+  log_format: "json"
+
+  metrics:
+    enabled: true
+    path: "/metrics"
+
+  tracing:
+    enabled: true
+    service_name: "gilmore"
+    otlp_endpoint: "http://localhost:4318/v1/traces"
+```
 
 ---
 

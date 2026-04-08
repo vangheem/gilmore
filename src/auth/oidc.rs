@@ -9,7 +9,10 @@ pub struct OidcClient {
 
 impl OidcClient {
     pub fn new(issuer_url: String, client_id: String) -> Self {
-        Self { issuer_url, client_id }
+        Self {
+            issuer_url,
+            client_id,
+        }
     }
 
     /// Returns the authorization redirect URL.
@@ -22,6 +25,8 @@ impl OidcClient {
 
     /// Exchange an authorization code for tokens (stub).
     pub async fn exchange_code(&self, _code: &str) -> Result<String, AuthError> {
-        Err(AuthError::Oidc("OIDC token exchange not yet implemented".to_string()))
+        Err(AuthError::Oidc(
+            "OIDC token exchange not yet implemented".to_string(),
+        ))
     }
 }

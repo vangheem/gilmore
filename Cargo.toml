@@ -16,6 +16,7 @@ tower-http = { version = "0.6", features = ["trace", "cors", "auth", "compressio
 hyper = { version = "1", features = ["full"] }
 hyper-util = { version = "0.1", features = ["full"] }
 reqwest = { version = "0.12", features = ["json", "rustls-tls"], default-features = false }
+prometheus = "0.14"
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
@@ -32,6 +33,11 @@ config = "0.14"
 # Observability
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+tracing-opentelemetry = "0.32"
+opentelemetry = "0.31"
+opentelemetry_sdk = { version = "0.31", features = ["rt-tokio"] }
+opentelemetry-otlp = { version = "0.31", features = ["trace", "http-proto", "reqwest-client"], default-features = false }
+opentelemetry-http = { version = "0.31", features = ["reqwest"] }
 
 # Error handling
 thiserror = "2"

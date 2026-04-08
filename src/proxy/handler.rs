@@ -1,4 +1,5 @@
 use super::{ProxyError, UpstreamRegistry};
+use crate::observability;
 use axum::{
     body::Body,
     extract::{Request, State},
@@ -21,10 +22,7 @@ pub struct ProxyState {
 /// Forwards the incoming request to the configured upstream, stripping
 /// hop-by-hop headers and propagating the response verbatim.
 #[instrument(skip_all, fields(upstream = %state.upstream_name))]
-pub async fn proxy_handler(
-    State(state): State<ProxyState>,
-    req: Request,
-) -> Response {
+pub async fn proxy_handler(State(state): State<ProxyState>, req: Request) -> Response {
     match forward(state, req).await {
         Ok(resp) => resp,
         Err(err) => {
@@ -94,15 +92,16 @@ async fn forward(state: ProxyState, req: Request) -> Result<Response, ProxyError
 fn forward_headers(incoming: &HeaderMap) -> reqwest::header::HeaderMap {
     let mut out = reqwest::header::HeaderMap::new();
     for (key, value) in incoming {
-        if !is_hop_by_hop(key.as_str()) {
-            if let (Ok(k), Ok(v)) = (
+        if !is_hop_by_hop(key.as_str())
+            && let (Ok(k), Ok(v)) = (
                 reqwest::header::HeaderName::from_bytes(key.as_str().as_bytes()),
                 reqwest::header::HeaderValue::from_bytes(value.as_bytes()),
-            ) {
-                out.insert(k, v);
-            }
+            )
+        {
+            out.insert(k, v);
         }
     }
+    observability::inject_trace_context_reqwest(&mut out);
     out
 }
 

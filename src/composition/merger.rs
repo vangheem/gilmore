@@ -1,4 +1,4 @@
-use super::{engine::StepResult, CompositionError};
+use super::{CompositionError, engine::StepResult};
 use crate::config::MergeStrategy;
 use serde_json::{Map, Value};
 
@@ -45,4 +45,98 @@ fn use_step(results: Vec<StepResult>, name: &str) -> Result<Value, CompositionEr
         .find(|r| r.name == name)
         .map(|r| r.body)
         .ok_or_else(|| CompositionError::MergeFailed(format!("step '{name}' not found in results")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn step(name: &str, body: Value) -> StepResult {
+        StepResult {
+            name: name.to_string(),
+            body,
+        }
+    }
+
+    // ── MergeObjects ─────────────────────────────────────────────────────────
+
+    #[test]
+    fn merge_objects_combines_fields() {
+        let results = vec![
+            step("users", json!({"id": "1", "name": "Alice"})),
+            step("reviews", json!({"reviews": [{"body": "Great!"}]})),
+        ];
+        let merged = merge(results, &MergeStrategy::MergeObjects).unwrap();
+
+        assert_eq!(merged["id"], json!("1"));
+        assert_eq!(merged["name"], json!("Alice"));
+        assert!(merged["reviews"].is_array());
+    }
+
+    #[test]
+    fn merge_objects_later_step_wins_on_key_conflict() {
+        let results = vec![
+            step("a", json!({"key": "first"})),
+            step("b", json!({"key": "second"})),
+        ];
+        let merged = merge(results, &MergeStrategy::MergeObjects).unwrap();
+        // Later step overwrites earlier
+        assert_eq!(merged["key"], json!("second"));
+    }
+
+    #[test]
+    fn merge_objects_non_object_stored_under_step_name() {
+        let results = vec![step("list_step", json!([1, 2, 3]))];
+        let merged = merge(results, &MergeStrategy::MergeObjects).unwrap();
+        assert_eq!(merged["list_step"], json!([1, 2, 3]));
+    }
+
+    #[test]
+    fn merge_objects_empty_results_returns_empty_object() {
+        let merged = merge(vec![], &MergeStrategy::MergeObjects).unwrap();
+        assert_eq!(merged, json!({}));
+    }
+
+    // ── Array strategy ────────────────────────────────────────────────────────
+
+    #[test]
+    fn merge_array_wraps_each_step_under_its_name() {
+        let results = vec![
+            step("users", json!({"id": "1"})),
+            step("products", json!({"id": "p1"})),
+        ];
+        let merged = merge(results, &MergeStrategy::Array).unwrap();
+
+        assert_eq!(merged["users"], json!({"id": "1"}));
+        assert_eq!(merged["products"], json!({"id": "p1"}));
+    }
+
+    #[test]
+    fn merge_array_empty_returns_empty_object() {
+        let merged = merge(vec![], &MergeStrategy::Array).unwrap();
+        assert_eq!(merged, json!({}));
+    }
+
+    // ── UseStep strategy ─────────────────────────────────────────────────────
+
+    #[test]
+    fn use_step_returns_named_step_body() {
+        let results = vec![step("a", json!({"x": 1})), step("b", json!({"y": 2}))];
+        let merged = merge(results, &MergeStrategy::UseStep("b".to_string())).unwrap();
+        assert_eq!(merged, json!({"y": 2}));
+    }
+
+    #[test]
+    fn use_step_missing_step_returns_error() {
+        let results = vec![step("a", json!({}))];
+        let result = merge(results, &MergeStrategy::UseStep("nonexistent".to_string()));
+        assert!(matches!(result, Err(CompositionError::MergeFailed(_))));
+    }
+
+    #[test]
+    fn use_step_empty_results_returns_error() {
+        let result = merge(vec![], &MergeStrategy::UseStep("any".to_string()));
+        assert!(matches!(result, Err(CompositionError::MergeFailed(_))));
+    }
 }

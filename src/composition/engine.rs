@@ -1,6 +1,7 @@
 use super::CompositionError;
 use crate::{
     config::{CompositionRouteConfig, CompositionStep},
+    observability,
     proxy::UpstreamRegistry,
 };
 use futures::future::join_all;
@@ -79,14 +80,20 @@ impl CompositionEngine {
             req = req.header(k.as_str(), v.as_str());
         }
 
-        let resp = req.send().await.map_err(|e| {
-            CompositionError::StepFailed(step.name.clone(), e.to_string())
-        })?;
+        let mut trace_headers = reqwest::header::HeaderMap::new();
+        observability::inject_trace_context_reqwest(&mut trace_headers);
+        req = req.headers(trace_headers);
+
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| CompositionError::StepFailed(step.name.clone(), e.to_string()))?;
 
         let status = resp.status();
-        let body: Value = resp.json().await.map_err(|e| {
-            CompositionError::StepFailed(step.name.clone(), e.to_string())
-        })?;
+        let body: Value = resp
+            .json()
+            .await
+            .map_err(|e| CompositionError::StepFailed(step.name.clone(), e.to_string()))?;
 
         if !status.is_success() {
             return Err(CompositionError::StepFailed(

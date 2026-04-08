@@ -1,0 +1,2 @@
+# Performance test results are written here by run-performance-tests.sh.
+# The actual result files (*.json) are gitignored.

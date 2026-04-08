@@ -1,9 +1,9 @@
 use axum::{
+    Json,
     extract::Request,
     http::StatusCode,
     middleware::Next,
     response::{IntoResponse, Response},
-    Json,
 };
 use dashmap::DashMap;
 use serde_json::json;
@@ -72,5 +72,68 @@ pub async fn rate_limit_middleware(
             Json(json!({ "error": "rate_limit_exceeded" })),
         )
             .into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allows_requests_within_limit() {
+        let limiter = RateLimiter::new(3, Duration::from_secs(60));
+        assert!(limiter.check("client-a"));
+        assert!(limiter.check("client-a"));
+        assert!(limiter.check("client-a"));
+    }
+
+    #[test]
+    fn denies_requests_over_limit() {
+        let limiter = RateLimiter::new(2, Duration::from_secs(60));
+        assert!(limiter.check("client-b"));
+        assert!(limiter.check("client-b"));
+        // Third request should be denied
+        assert!(!limiter.check("client-b"));
+    }
+
+    #[test]
+    fn different_clients_have_independent_windows() {
+        let limiter = RateLimiter::new(1, Duration::from_secs(60));
+        assert!(limiter.check("client-c"));
+        assert!(!limiter.check("client-c")); // over limit
+
+        // A different client is not affected
+        assert!(limiter.check("client-d"));
+    }
+
+    #[test]
+    fn window_reset_allows_requests_again() {
+        let limiter = RateLimiter::new(1, Duration::from_millis(1));
+        assert!(limiter.check("client-e"));
+        assert!(!limiter.check("client-e")); // over limit
+
+        // Sleep past the 1ms window
+        std::thread::sleep(Duration::from_millis(5));
+
+        // Window should have reset
+        assert!(limiter.check("client-e"));
+    }
+
+    #[test]
+    fn zero_max_requests_denies_all() {
+        // With max_requests=0, every request should be denied including the first.
+        // The entry is initialised with count=0 and `0 < 0` is false, so false is
+        // returned immediately without incrementing.
+        let limiter = RateLimiter::new(0, Duration::from_secs(60));
+        assert!(!limiter.check("brand-new-key"));
+        assert!(!limiter.check("brand-new-key"));
+    }
+
+    #[test]
+    fn single_request_limit_enforced() {
+        let limiter = RateLimiter::new(1, Duration::from_secs(60));
+        assert!(limiter.check("single"));
+        assert!(!limiter.check("single"));
+        assert!(!limiter.check("single"));
     }
 }

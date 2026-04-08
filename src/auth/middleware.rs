@@ -1,12 +1,11 @@
-use super::{AuthError, JwtValidator};
+use super::{AuthError, JwksValidator, JwtValidator};
 use crate::config::RouteAuthPolicy;
 use axum::{
-    body::Body,
+    Json,
     extract::Request,
-    http::{header, StatusCode},
+    http::{StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
-    Json,
 };
 use serde_json::json;
 use std::sync::Arc;
@@ -14,7 +13,11 @@ use std::sync::Arc;
 /// Shared auth state injected into the middleware.
 #[derive(Clone)]
 pub struct AuthState {
+    /// Validates tokens using a shared secret or PEM public key.
     pub jwt_validator: Option<Arc<JwtValidator>>,
+    /// Validates tokens using public keys fetched from an OAuth2 JWKS endpoint.
+    /// Takes precedence over `jwt_validator` when both are configured.
+    pub jwks_validator: Option<Arc<JwksValidator>>,
 }
 
 /// Axum middleware that enforces a [`RouteAuthPolicy`].
@@ -24,34 +27,43 @@ pub async fn auth_middleware(
     req: Request,
     next: Next,
 ) -> Response {
-    match enforce_policy(&policy, &state, &req) {
+    // Extract the Authorization header value before any await points so we
+    // don't hold a reference to `req` across the async boundary (Request<Body>
+    // is not Sync, which would prevent the future from being Send).
+    let auth_header: Option<String> = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_owned());
+
+    match enforce_policy(&policy, &state, auth_header).await {
         Ok(()) => next.run(req).await,
         Err(err) => auth_error_response(err),
     }
 }
 
-fn enforce_policy(
+async fn enforce_policy(
     policy: &RouteAuthPolicy,
     state: &AuthState,
-    req: &Request<Body>,
+    auth_header: Option<String>,
 ) -> Result<(), AuthError> {
     match policy {
         RouteAuthPolicy::None => Ok(()),
 
         RouteAuthPolicy::RequireJwt | RouteAuthPolicy::RequireClaims(_) => {
-            let validator = state
-                .jwt_validator
-                .as_ref()
-                .ok_or_else(|| AuthError::TokenValidation("JWT not configured".to_string()))?;
+            let header_val = auth_header.ok_or(AuthError::MissingHeader)?;
+            let token = JwtValidator::extract_bearer(&header_val)?;
 
-            let header_val = req
-                .headers()
-                .get(header::AUTHORIZATION)
-                .and_then(|v| v.to_str().ok())
-                .ok_or(AuthError::MissingHeader)?;
-
-            let token = JwtValidator::extract_bearer(header_val)?;
-            let claims = validator.validate(token)?;
+            // Prefer JWKS validator (no shared secret needed) when available.
+            let claims = if let Some(jwks) = &state.jwks_validator {
+                jwks.validate(token).await?
+            } else if let Some(jwt) = &state.jwt_validator {
+                jwt.validate(token)?
+            } else {
+                return Err(AuthError::TokenValidation(
+                    "no JWT validator configured".to_string(),
+                ));
+            };
 
             if let RouteAuthPolicy::RequireClaims(required) = policy {
                 for (key, expected) in required {
@@ -72,7 +84,9 @@ fn enforce_policy(
 
         RouteAuthPolicy::RequireOidc => {
             // Placeholder: full OIDC session check would inspect a session cookie/token
-            Err(AuthError::Oidc("OIDC session validation not yet implemented".to_string()))
+            Err(AuthError::Oidc(
+                "OIDC session validation not yet implemented".to_string(),
+            ))
         }
     }
 }

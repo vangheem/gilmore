@@ -18,9 +18,11 @@ pub enum AuthError {
     Oidc(String),
 }
 
+pub mod jwks;
 pub mod jwt;
 pub mod middleware;
 pub mod oidc;
 
+pub use jwks::JwksValidator;
 pub use jwt::JwtValidator;
 pub use middleware::AuthState;

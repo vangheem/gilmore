@@ -19,17 +19,15 @@
 //        with the id extracted from the partial object, then merge the response in.
 //     f. Recurse until no more resolution is needed.
 
-use std::{
-    collections::HashMap,
-    sync::Arc,
-};
+use std::{collections::HashMap, sync::Arc};
 
 use reqwest::Client;
 use serde_json::{Map, Value};
 use thiserror::Error;
-use tracing::{debug, warn, info};
+use tracing::{debug, info, warn};
 
 use crate::config::UpstreamConfig;
+use crate::observability;
 
 // ---------------------------------------------------------------------------
 // Error type
@@ -164,7 +162,10 @@ impl FederatedEngine {
             });
         }
 
-        Ok(Self { downstreams, client })
+        Ok(Self {
+            downstreams,
+            client,
+        })
     }
 
     /// Collect all federated routes from all downstream specs.
@@ -174,9 +175,7 @@ impl FederatedEngine {
             if let Some(paths) = ds.spec.get("paths").and_then(Value::as_object) {
                 for (path, path_item) in paths {
                     if path_item.get("get").is_some() {
-                        let response_ref = ds
-                            .response_ref_for_path(path)
-                            .map(|s| s.to_string());
+                        let response_ref = ds.response_ref_for_path(path).map(|s| s.to_string());
                         routes.push(FederatedRoute {
                             path_template: path.clone(),
                             downstream_name: ds.name.clone(),
@@ -225,18 +224,25 @@ impl FederatedEngine {
                     for (k, v) in &headers {
                         req = req.header(k.as_str(), v.as_str());
                     }
-                    let resp = req.send().await.map_err(|e| FederatedError::UpstreamRequest {
-                        upstream: ds_name.clone(),
-                        path: resolved_path.clone(),
-                        err: e.to_string(),
-                    })?;
-                    let body: Value = resp.json().await.map_err(|e| {
-                        FederatedError::UpstreamRequest {
+                    let mut trace_headers = reqwest::header::HeaderMap::new();
+                    observability::inject_trace_context_reqwest(&mut trace_headers);
+                    req = req.headers(trace_headers);
+                    let resp = req
+                        .send()
+                        .await
+                        .map_err(|e| FederatedError::UpstreamRequest {
                             upstream: ds_name.clone(),
                             path: resolved_path.clone(),
                             err: e.to_string(),
-                        }
-                    })?;
+                        })?;
+                    let body: Value =
+                        resp.json()
+                            .await
+                            .map_err(|e| FederatedError::UpstreamRequest {
+                                upstream: ds_name.clone(),
+                                path: resolved_path.clone(),
+                                err: e.to_string(),
+                            })?;
                     Ok::<_, FederatedError>((ds_name, rref, body))
                 }
             })
@@ -254,10 +260,8 @@ impl FederatedEngine {
                         }
                     }
                     // Remember the primary $ref for nested resolution
-                    if primary_ref.is_none() {
-                        if let Some(r) = rref {
-                            primary_ref = Some(r);
-                        }
+                    if primary_ref.is_none() && let Some(r) = rref {
+                        primary_ref = Some(r);
                     }
                 }
                 Err(e) => {
@@ -320,9 +324,7 @@ impl FederatedEngine {
                         }
                     }
 
-                    let response_ref = ds
-                        .response_ref_for_path(tmpl)
-                        .map(|s| s.to_string());
+                    let response_ref = ds.response_ref_for_path(tmpl).map(|s| s.to_string());
 
                     results.push((resolved, ds, response_ref));
                 }
@@ -388,20 +390,19 @@ impl FederatedEngine {
     fn collect_ref_properties(&self, ref_str: &str) -> Vec<(String, String, bool)> {
         let mut result = Vec::new();
         for ds in &self.downstreams {
-            if let Some(schema) = ds.resolve_ref(ref_str) {
-                if let Some(props) = schema.get("properties").and_then(Value::as_object) {
-                    for (name, prop) in props {
-                        if let Some(r) = prop.get("$ref").and_then(Value::as_str) {
-                            result.push((name.clone(), r.to_string(), false));
-                        } else if prop.get("type").and_then(Value::as_str) == Some("array") {
-                            if let Some(r) = prop
-                                .get("items")
-                                .and_then(|i| i.get("$ref"))
-                                .and_then(Value::as_str)
-                            {
-                                result.push((name.clone(), r.to_string(), true));
-                            }
-                        }
+            if let Some(schema) = ds.resolve_ref(ref_str)
+                && let Some(props) = schema.get("properties").and_then(Value::as_object)
+            {
+                for (name, prop) in props {
+                    if let Some(r) = prop.get("$ref").and_then(Value::as_str) {
+                        result.push((name.clone(), r.to_string(), false));
+                    } else if prop.get("type").and_then(Value::as_str) == Some("array")
+                        && let Some(r) = prop
+                            .get("items")
+                            .and_then(|i| i.get("$ref"))
+                            .and_then(Value::as_str)
+                    {
+                        result.push((name.clone(), r.to_string(), true));
                     }
                 }
             }
@@ -481,6 +482,9 @@ impl FederatedEngine {
         for (k, v) in headers {
             req = req.header(k.as_str(), v.as_str());
         }
+        let mut trace_headers = reqwest::header::HeaderMap::new();
+        observability::inject_trace_context_reqwest(&mut trace_headers);
+        req = req.headers(trace_headers);
         req.send()
             .await
             .map_err(|e| FederatedError::UpstreamRequest {
@@ -503,14 +507,11 @@ impl FederatedEngine {
 // ---------------------------------------------------------------------------
 
 /// Merge `source` JSON object into `target` in place.
-fn merge_into(target: &mut Value, source: Value) {
-    match (target, source) {
-        (Value::Object(t), Value::Object(s)) => {
-            for (k, v) in s {
-                t.insert(k, v);
-            }
+pub(crate) fn merge_into(target: &mut Value, source: Value) {
+    if let (Value::Object(t), Value::Object(s)) = (target, source) {
+        for (k, v) in s {
+            t.insert(k, v);
         }
-        _ => {}
     }
 }
 
@@ -519,7 +520,7 @@ fn merge_into(target: &mut Value, source: Value) {
 ///
 /// Example: "/products/{product_id}" + `{"id": "1"}` → "/products/1"
 /// The function also tries the field `id` as a fallback for single-param paths.
-fn resolve_path_template(template: &str, value: &Value) -> Option<String> {
+pub(crate) fn resolve_path_template(template: &str, value: &Value) -> Option<String> {
     let mut resolved = template.to_string();
     // Find all {param} placeholders
     let mut start = 0;
@@ -533,10 +534,513 @@ fn resolve_path_template(template: &str, value: &Value) -> Option<String> {
             .get(param_name)
             .or_else(|| value.get("id"))
             .and_then(Value::as_str)?;
-        resolved = format!("{}{}{}", &resolved[..abs_open], val, &resolved[abs_close + 1..]);
+        resolved = format!(
+            "{}{}{}",
+            &resolved[..abs_open],
+            val,
+            &resolved[abs_close + 1..]
+        );
         start = abs_open + val.len();
     }
     Some(resolved)
 }
 
 pub type SharedFederatedEngine = Arc<FederatedEngine>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    // ── Helpers ───────────────────────────────────────────────────────────────
+
+    /// Build a minimal DownstreamSpec from a serde_json Value.
+    fn make_spec(name: &str, base_url: &str, spec: Value) -> DownstreamSpec {
+        DownstreamSpec {
+            name: name.to_string(),
+            base_url: base_url.to_string(),
+            spec,
+        }
+    }
+
+    /// Build a minimal OpenAPI spec with a single GET path returning `ref_name`.
+    fn simple_openapi(path: &str, schema_name: &str, schema: Value) -> Value {
+        json!({
+            "paths": {
+                path: {
+                    "get": {
+                        "responses": {
+                            "200": {
+                                "content": {
+                                    "application/json": {
+                                        "schema": {
+                                            "$ref": format!("#/components/schemas/{schema_name}")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "components": {
+                "schemas": {
+                    schema_name: schema
+                }
+            }
+        })
+    }
+
+    /// Build a FederatedEngine from a vec of DownstreamSpec (no HTTP calls).
+    fn engine_from_specs(specs: Vec<DownstreamSpec>) -> FederatedEngine {
+        FederatedEngine {
+            downstreams: specs,
+            client: reqwest::Client::new(),
+        }
+    }
+
+    // ── DownstreamSpec::resolve_ref ───────────────────────────────────────────
+
+    #[test]
+    fn resolve_ref_valid_path() {
+        let spec = make_spec(
+            "users",
+            "http://localhost:3001",
+            json!({
+                "components": {
+                    "schemas": {
+                        "User": {
+                            "type": "object",
+                            "properties": {
+                                "id": {"type": "string"},
+                                "name": {"type": "string"}
+                            }
+                        }
+                    }
+                }
+            }),
+        );
+
+        let resolved = spec.resolve_ref("#/components/schemas/User").unwrap();
+        assert!(resolved.get("properties").is_some());
+    }
+
+    #[test]
+    fn resolve_ref_missing_path_returns_none() {
+        let spec = make_spec("svc", "http://localhost", json!({}));
+        assert!(spec.resolve_ref("#/components/schemas/Missing").is_none());
+    }
+
+    #[test]
+    fn resolve_ref_non_local_ref_returns_none() {
+        let spec = make_spec("svc", "http://localhost", json!({}));
+        assert!(
+            spec.resolve_ref("https://example.com/schemas/Foo")
+                .is_none()
+        );
+    }
+
+    // ── DownstreamSpec::response_ref_for_path ────────────────────────────────
+
+    #[test]
+    fn response_ref_for_path_returns_correct_ref() {
+        let spec = make_spec(
+            "users",
+            "http://localhost:3001",
+            simple_openapi("/users/{user_id}", "User", json!({"type": "object"})),
+        );
+
+        let r = spec.response_ref_for_path("/users/{user_id}").unwrap();
+        assert_eq!(r, "#/components/schemas/User");
+    }
+
+    #[test]
+    fn response_ref_for_path_missing_path_returns_none() {
+        let spec = make_spec(
+            "users",
+            "http://localhost:3001",
+            simple_openapi("/users/{user_id}", "User", json!({})),
+        );
+        assert!(spec.response_ref_for_path("/nonexistent").is_none());
+    }
+
+    #[test]
+    fn response_ref_for_path_path_without_get_returns_none() {
+        let spec = make_spec(
+            "svc",
+            "http://localhost",
+            json!({
+                "paths": {
+                    "/items": {
+                        "post": {}
+                    }
+                }
+            }),
+        );
+        assert!(spec.response_ref_for_path("/items").is_none());
+    }
+
+    // ── resolve_path_template ─────────────────────────────────────────────────
+
+    #[test]
+    fn resolve_path_template_exact_param_name_match() {
+        let value = json!({"user_id": "42"});
+        let resolved = resolve_path_template("/users/{user_id}", &value).unwrap();
+        assert_eq!(resolved, "/users/42");
+    }
+
+    #[test]
+    fn resolve_path_template_falls_back_to_id_field() {
+        let value = json!({"id": "99"});
+        let resolved = resolve_path_template("/products/{product_id}", &value).unwrap();
+        assert_eq!(resolved, "/products/99");
+    }
+
+    #[test]
+    fn resolve_path_template_no_params() {
+        let value = json!({});
+        let resolved = resolve_path_template("/users", &value).unwrap();
+        assert_eq!(resolved, "/users");
+    }
+
+    #[test]
+    fn resolve_path_template_missing_param_returns_none() {
+        let value = json!({"unrelated": "x"});
+        let result = resolve_path_template("/users/{user_id}", &value);
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn resolve_path_template_multiple_params() {
+        let value = json!({"org_id": "org1", "user_id": "u1"});
+        let resolved = resolve_path_template("/orgs/{org_id}/users/{user_id}", &value).unwrap();
+        assert_eq!(resolved, "/orgs/org1/users/u1");
+    }
+
+    // ── merge_into ────────────────────────────────────────────────────────────
+
+    #[test]
+    fn merge_into_adds_missing_fields() {
+        let mut target = json!({"id": "1", "name": "Alice"});
+        let source = json!({"reviews": [], "score": 5});
+        merge_into(&mut target, source);
+
+        assert_eq!(target["id"], json!("1"));
+        assert_eq!(target["name"], json!("Alice"));
+        assert!(target["reviews"].is_array());
+        assert_eq!(target["score"], json!(5));
+    }
+
+    #[test]
+    fn merge_into_source_field_overwrites_target() {
+        let mut target = json!({"key": "old"});
+        let source = json!({"key": "new"});
+        merge_into(&mut target, source);
+        assert_eq!(target["key"], json!("new"));
+    }
+
+    #[test]
+    fn merge_into_non_object_target_is_noop() {
+        let mut target = json!([1, 2, 3]);
+        let source = json!({"x": 1});
+        merge_into(&mut target, source);
+        // Target should be unchanged
+        assert_eq!(target, json!([1, 2, 3]));
+    }
+
+    #[test]
+    fn merge_into_non_object_source_is_noop() {
+        let mut target = json!({"a": 1});
+        let source = json!("a string");
+        merge_into(&mut target, source);
+        assert_eq!(target, json!({"a": 1}));
+    }
+
+    // ── FederatedEngine::routes ───────────────────────────────────────────────
+
+    #[test]
+    fn routes_collects_all_get_endpoints() {
+        let spec = simple_openapi("/users/{id}", "User", json!({"type": "object"}));
+        let engine = engine_from_specs(vec![make_spec("users", "http://localhost:3001", spec)]);
+
+        let routes = engine.routes();
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].path_template, "/users/{id}");
+        assert_eq!(routes[0].downstream_name, "users");
+        assert_eq!(
+            routes[0].response_ref.as_deref(),
+            Some("#/components/schemas/User")
+        );
+    }
+
+    #[test]
+    fn routes_ignores_non_get_methods() {
+        let spec = json!({
+            "paths": {
+                "/items": {
+                    "post": {},
+                    "put": {}
+                }
+            }
+        });
+        let engine = engine_from_specs(vec![make_spec("svc", "http://localhost", spec)]);
+        assert!(engine.routes().is_empty());
+    }
+
+    #[test]
+    fn routes_aggregates_across_multiple_downstreams() {
+        let spec_a = simple_openapi("/users/{id}", "User", json!({}));
+        let spec_b = simple_openapi("/products/{id}", "Product", json!({}));
+        let engine = engine_from_specs(vec![
+            make_spec("users", "http://localhost:3001", spec_a),
+            make_spec("products", "http://localhost:3002", spec_b),
+        ]);
+
+        let routes = engine.routes();
+        assert_eq!(routes.len(), 2);
+    }
+
+    // ── FederatedEngine::find_matches ─────────────────────────────────────────
+
+    #[test]
+    fn find_matches_exact_path() {
+        let spec = simple_openapi("/users", "UserList", json!({}));
+        let engine = engine_from_specs(vec![make_spec("users", "http://localhost:3001", spec)]);
+
+        let matches = engine.find_matches("/users");
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].0, "/users");
+    }
+
+    #[test]
+    fn find_matches_path_with_param() {
+        let spec = simple_openapi("/users/{user_id}", "User", json!({}));
+        let engine = engine_from_specs(vec![make_spec("users", "http://localhost:3001", spec)]);
+
+        let matches = engine.find_matches("/users/42");
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].0, "/users/42");
+    }
+
+    #[test]
+    fn find_matches_no_match_returns_empty() {
+        let spec = simple_openapi("/users/{id}", "User", json!({}));
+        let engine = engine_from_specs(vec![make_spec("users", "http://localhost:3001", spec)]);
+
+        // Different segment count
+        let matches = engine.find_matches("/users/1/reviews");
+        assert!(matches.is_empty());
+    }
+
+    #[test]
+    fn find_matches_multiple_downstreams_for_same_path() {
+        // Both services have /users/{id}
+        let spec_a = simple_openapi(
+            "/users/{id}",
+            "User",
+            json!({"type": "object", "properties": {"id": {}, "name": {}}}),
+        );
+        let spec_b = simple_openapi(
+            "/users/{id}",
+            "User",
+            json!({"type": "object", "properties": {"id": {}, "reviews": {}}}),
+        );
+        let engine = engine_from_specs(vec![
+            make_spec("users", "http://localhost:3001", spec_a),
+            make_spec("reviews", "http://localhost:3002", spec_b),
+        ]);
+
+        let matches = engine.find_matches("/users/7");
+        assert_eq!(matches.len(), 2);
+    }
+
+    #[test]
+    fn find_matches_literal_segment_mismatch() {
+        let spec = simple_openapi("/users/{id}", "User", json!({}));
+        let engine = engine_from_specs(vec![make_spec("users", "http://localhost:3001", spec)]);
+
+        // "products" doesn't match "users"
+        let matches = engine.find_matches("/products/1");
+        assert!(matches.is_empty());
+    }
+
+    // ── FederatedEngine::collect_ref_properties ───────────────────────────────
+
+    #[test]
+    fn collect_ref_properties_direct_ref() {
+        let spec = json!({
+            "components": {
+                "schemas": {
+                    "User": {
+                        "type": "object",
+                        "properties": {
+                            "id": {"type": "string"},
+                            "address": {"$ref": "#/components/schemas/Address"}
+                        }
+                    }
+                }
+            }
+        });
+        let engine = engine_from_specs(vec![make_spec("svc", "http://localhost", spec)]);
+
+        let props = engine.collect_ref_properties("#/components/schemas/User");
+        assert_eq!(props.len(), 1);
+        assert_eq!(props[0].0, "address");
+        assert_eq!(props[0].1, "#/components/schemas/Address");
+        assert!(!props[0].2); // not an array
+    }
+
+    #[test]
+    fn collect_ref_properties_array_ref() {
+        let spec = json!({
+            "components": {
+                "schemas": {
+                    "User": {
+                        "type": "object",
+                        "properties": {
+                            "reviews": {
+                                "type": "array",
+                                "items": {"$ref": "#/components/schemas/Review"}
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        let engine = engine_from_specs(vec![make_spec("svc", "http://localhost", spec)]);
+
+        let props = engine.collect_ref_properties("#/components/schemas/User");
+        assert_eq!(props.len(), 1);
+        assert_eq!(props[0].0, "reviews");
+        assert_eq!(props[0].1, "#/components/schemas/Review");
+        assert!(props[0].2); // is an array
+    }
+
+    #[test]
+    fn collect_ref_properties_plain_type_not_included() {
+        let spec = json!({
+            "components": {
+                "schemas": {
+                    "User": {
+                        "type": "object",
+                        "properties": {
+                            "id": {"type": "string"},
+                            "name": {"type": "string"}
+                        }
+                    }
+                }
+            }
+        });
+        let engine = engine_from_specs(vec![make_spec("svc", "http://localhost", spec)]);
+
+        let props = engine.collect_ref_properties("#/components/schemas/User");
+        assert!(props.is_empty());
+    }
+
+    #[test]
+    fn collect_ref_properties_unknown_ref_returns_empty() {
+        let spec = json!({"components": {"schemas": {}}});
+        let engine = engine_from_specs(vec![make_spec("svc", "http://localhost", spec)]);
+
+        let props = engine.collect_ref_properties("#/components/schemas/DoesNotExist");
+        assert!(props.is_empty());
+    }
+
+    // ── FederatedEngine::find_resolver_paths ──────────────────────────────────
+
+    #[test]
+    fn find_resolver_paths_finds_downstream_for_missing_fields() {
+        let spec = json!({
+            "paths": {
+                "/products/{product_id}": {
+                    "get": {
+                        "responses": {
+                            "200": {
+                                "content": {
+                                    "application/json": {
+                                        "schema": {
+                                            "$ref": "#/components/schemas/Product"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "components": {
+                "schemas": {
+                    "Product": {
+                        "type": "object",
+                        "properties": {
+                            "id": {"type": "string"},
+                            "name": {"type": "string"}
+                        }
+                    }
+                }
+            }
+        });
+        let engine = engine_from_specs(vec![make_spec("products", "http://localhost:3003", spec)]);
+
+        // Partial product — only has id, missing name
+        let partial = json!({"id": "p1"});
+        let paths = engine.find_resolver_paths(&partial, "#/components/schemas/Product");
+        assert_eq!(paths.len(), 1);
+        assert_eq!(paths[0].0, "/products/p1");
+    }
+
+    #[test]
+    fn find_resolver_paths_skips_when_all_fields_present() {
+        let spec = json!({
+            "paths": {
+                "/products/{product_id}": {
+                    "get": {
+                        "responses": {
+                            "200": {
+                                "content": {
+                                    "application/json": {
+                                        "schema": {"$ref": "#/components/schemas/Product"}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "components": {
+                "schemas": {
+                    "Product": {
+                        "type": "object",
+                        "properties": {
+                            "id": {"type": "string"},
+                            "name": {"type": "string"}
+                        }
+                    }
+                }
+            }
+        });
+        let engine = engine_from_specs(vec![make_spec("products", "http://localhost:3003", spec)]);
+
+        // Already has all fields — nothing to resolve
+        let full = json!({"id": "p1", "name": "Widget"});
+        let paths = engine.find_resolver_paths(&full, "#/components/schemas/Product");
+        assert!(paths.is_empty());
+    }
+
+    // ── FederatedEngine::handle — no-match ────────────────────────────────────
+
+    #[tokio::test]
+    async fn handle_returns_no_match_error_for_unknown_path() {
+        let spec = simple_openapi("/users/{id}", "User", json!({}));
+        let engine = engine_from_specs(vec![make_spec("users", "http://localhost:3001", spec)]);
+
+        let result = engine
+            .handle(
+                "/nonexistent/path/segments",
+                &std::collections::HashMap::new(),
+            )
+            .await;
+
+        assert!(matches!(result, Err(FederatedError::NoMatch(_))));
+    }
+}

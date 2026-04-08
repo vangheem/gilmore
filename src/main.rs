@@ -6,14 +6,15 @@ use std::sync::Arc;
 use anyhow::Context;
 use axum::{
     Router,
+    body::Body,
     extract::{Path, Request, State},
     middleware::from_fn_with_state,
     response::{IntoResponse, Response},
     routing::get,
 };
 use tower_http::trace::TraceLayer;
+use tracing::Level;
 use tracing::info;
-use tracing_subscriber::{EnvFilter, fmt};
 
 mod auth;
 mod composition;
@@ -21,13 +22,14 @@ mod config;
 mod error;
 mod federated;
 mod middleware;
+mod observability;
 mod proxy;
 
-use auth::{AuthState, JwtValidator, middleware::auth_middleware};
+use auth::{AuthState, JwksValidator, JwtValidator, middleware::auth_middleware};
 use composition::CompositionEngine;
 use config::{GatewayConfig, RouteAuthPolicy};
 use federated::{FederatedEngine, SharedFederatedEngine};
-use proxy::{proxy_handler, ProxyState, UpstreamRegistry};
+use proxy::{ProxyState, UpstreamRegistry, proxy_handler};
 
 // ---------------------------------------------------------------------------
 // Composition handler
@@ -39,17 +41,12 @@ struct CompositionState {
     route_config: Arc<config::CompositionRouteConfig>,
 }
 
-async fn composition_handler(
-    State(state): State<CompositionState>,
-    req: Request,
-) -> Response {
+async fn composition_handler(State(state): State<CompositionState>, req: Request) -> Response {
     // Forward request headers to each upstream step (e.g. Authorization).
     let headers: HashMap<String, String> = req
         .headers()
         .iter()
-        .filter_map(|(k, v)| {
-            v.to_str().ok().map(|s| (k.to_string(), s.to_string()))
-        })
+        .filter_map(|(k, v)| v.to_str().ok().map(|s| (k.to_string(), s.to_string())))
         .collect();
 
     match state.engine.execute(&state.route_config, &headers).await {
@@ -105,11 +102,7 @@ async fn federated_handler(
 // Helper: attach auth middleware to a router for a given policy
 // ---------------------------------------------------------------------------
 
-fn with_auth(
-    router: Router,
-    policy: RouteAuthPolicy,
-    auth_state: Arc<AuthState>,
-) -> Router {
+fn with_auth(router: Router, policy: RouteAuthPolicy, auth_state: Arc<AuthState>) -> Router {
     router.layer(from_fn_with_state(
         (Arc::clone(&auth_state), policy),
         |State((auth_state, policy)): State<(Arc<AuthState>, RouteAuthPolicy)>,
@@ -122,17 +115,15 @@ fn with_auth(
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    // ── Logging ──────────────────────────────────────────────────────────────
-    fmt()
-        .with_env_filter(EnvFilter::from_default_env())
-        .init();
-
     // ── Configuration ────────────────────────────────────────────────────────
     let config_path = std::env::var("GILMORE_CONFIG").unwrap_or_else(|_| "gilmore.yaml".into());
     let cfg = GatewayConfig::from_file(&config_path).unwrap_or_else(|_| {
         info!("No config file found at {config_path}, using defaults");
         GatewayConfig::default()
     });
+
+    // ── Observability ────────────────────────────────────────────────────────
+    let (observability, _observability_guard) = observability::setup(cfg.observability.as_ref())?;
 
     // ── Upstream registry ────────────────────────────────────────────────────
     let registry = Arc::new(
@@ -150,16 +141,29 @@ async fn main() -> anyhow::Result<()> {
         .context("failed to build JWT validator")?
         .map(Arc::new);
 
-    let auth_state = Arc::new(AuthState { jwt_validator });
+    // Build the JWKS validator when an `auth.jwks` section is present.
+    // This performs an OIDC discovery + initial key fetch at startup.
+    let jwks_validator: Option<Arc<JwksValidator>> =
+        if let Some(jwks_cfg) = cfg.auth.as_ref().and_then(|a| a.jwks.as_ref()) {
+            info!(issuer_url = %jwks_cfg.issuer_url, "initialising JWKS validator");
+            let v = JwksValidator::from_config(jwks_cfg)
+                .await
+                .context("failed to initialise JWKS validator")?;
+            Some(Arc::new(v))
+        } else {
+            None
+        };
+
+    let auth_state = Arc::new(AuthState {
+        jwt_validator,
+        jwks_validator,
+    });
 
     // ── Composition engine ───────────────────────────────────────────────────
     let composition_engine = Arc::new(CompositionEngine::new(Arc::clone(&registry)));
 
     // ── Federated engine (if any upstreams have openapi_url) ─────────────────
-    let has_federated_upstreams = cfg
-        .upstreams
-        .values()
-        .any(|u| u.openapi_url.is_some());
+    let has_federated_upstreams = cfg.upstreams.values().any(|u| u.openapi_url.is_some());
 
     let federated_engine: Option<SharedFederatedEngine> = if has_federated_upstreams {
         info!("federated mode: fetching OpenAPI specs from upstreams");
@@ -179,8 +183,16 @@ async fn main() -> anyhow::Result<()> {
     };
 
     // ── Router ───────────────────────────────────────────────────────────────
-    let mut app = Router::new()
-        .route("/health", get(middleware::health_handler));
+    let mut app = Router::new().route("/health", get(middleware::health_handler));
+
+    if let Some(metrics_path) = observability.metrics_path(cfg.observability.as_ref())
+        && let Some(metrics) = observability.metrics()
+    {
+        app = app.route(
+            &metrics_path,
+            get(observability::metrics_handler).with_state(metrics),
+        );
+    }
 
     // Register explicit routes from configuration
     for route in &cfg.routes {
@@ -259,8 +271,30 @@ async fn main() -> anyhow::Result<()> {
             },
         ))
         .layer(axum::middleware::from_fn(middleware::request_id_middleware))
-        .layer(axum::middleware::from_fn(middleware::request_logging_middleware))
-        .layer(TraceLayer::new_for_http());
+        .layer(axum::middleware::from_fn(
+            middleware::request_logging_middleware,
+        ))
+        .layer(
+            TraceLayer::new_for_http().make_span_with(|req: &Request<Body>| {
+                let span = tracing::span!(
+                    Level::INFO,
+                    "http_request",
+                    method = %req.method(),
+                    route = %req.uri().path()
+                );
+                observability::attach_remote_parent(&span, req.headers());
+                span
+            }),
+        );
+
+    let app = if let Some(metrics) = observability.metrics() {
+        app.layer(from_fn_with_state(
+            metrics,
+            observability::metrics_middleware,
+        ))
+    } else {
+        app
+    };
 
     // ── Start server ─────────────────────────────────────────────────────────
     let listener = tokio::net::TcpListener::bind(&cfg.listen)

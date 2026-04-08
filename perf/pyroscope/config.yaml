@@ -1,0 +1,19 @@
+# Pyroscope server configuration
+# Stores profiles pushed by the Alloy agent.
+storage:
+  path: /var/lib/pyroscope
+
+server:
+  http_listen_port: 4040
+
+# Accept profiles from Alloy (push mode)
+ingester:
+  lifecycler:
+    ring:
+      replication_factor: 1
+      kvstore:
+        store: inmemory
+
+limits:
+  ingestion_rate_mb: 4
+  ingestion_burst_size_mb: 8

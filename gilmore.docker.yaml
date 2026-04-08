@@ -37,3 +37,10 @@ auth:
 observability:
   log_level: "info"
   log_format: "pretty"
+  metrics:
+    enabled: true
+    path: "/metrics"
+  tracing:
+    enabled: false
+    service_name: "gilmore"
+    otlp_endpoint: "http://otel-collector:4318/v1/traces"

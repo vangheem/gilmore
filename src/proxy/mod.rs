@@ -18,6 +18,6 @@ pub enum ProxyError {
 pub mod handler;
 pub mod upstream;
 
-pub use handler::proxy_handler;
 pub use handler::ProxyState;
+pub use handler::proxy_handler;
 pub use upstream::UpstreamRegistry;

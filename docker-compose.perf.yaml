@@ -1,0 +1,121 @@
+# docker-compose.perf.yaml
+# Performance test stack for gilmore.
+#
+# Builds and runs the full gateway stack, then executes k6 load tests against it.
+# Optionally starts a Pyroscope profiling server (--profile profiler) so you can
+# capture continuous CPU/memory profiles during the test run and inspect them in
+# the Pyroscope UI at http://localhost:4040.
+#
+# Usage:
+#   # Basic performance tests (no profiling):
+#   docker compose -f docker-compose.yaml -f docker-compose.perf.yaml \
+#     --profile perf up --build --exit-code-from k6
+#
+#   # With profiler (Pyroscope UI at http://localhost:4040):
+#   docker compose -f docker-compose.yaml -f docker-compose.perf.yaml \
+#     --profile perf --profile profiler up --build --exit-code-from k6
+#
+#   # Run a specific test suite (health | federated | mixed):
+#   PERF_TEST=health docker compose -f docker-compose.yaml -f docker-compose.perf.yaml \
+#     --profile perf up --build --exit-code-from k6
+#
+# Results are written to ./perf/results/ (mounted into the k6 container).
+
+services:
+
+  # ---------------------------------------------------------------------------
+  # gilmore gateway — performance build
+  # Same image as the full profile but with performance config overrides.
+  # Override in docker-compose.yaml to add Pyroscope env vars when --profile profiler.
+  # ---------------------------------------------------------------------------
+  gilmore:
+    profiles: ["perf", "profiler"]
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    volumes:
+      - ./gilmore.docker.yaml:/app/gilmore.yaml:ro
+    environment:
+      GILMORE_CONFIG: /app/gilmore.yaml
+      # When the profiler profile is active, the pyroscope sidecar is present.
+      # The gateway itself exposes pprof-compatible data via the Pyroscope Rust SDK
+      # if PYROSCOPE_SERVER_ADDRESS is set (no-op otherwise).
+      PYROSCOPE_SERVER_ADDRESS: "${PYROSCOPE_SERVER_ADDRESS:-}"
+      PYROSCOPE_APPLICATION_NAME: "gilmore"
+    ports:
+      - "8080:8080"
+    depends_on:
+      users-service:
+        condition: service_healthy
+      reviews-service:
+        condition: service_healthy
+      products-service:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/health || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  # ---------------------------------------------------------------------------
+  # k6 load tester
+  # Runs the test suite specified by PERF_TEST env var (defaults to "mixed").
+  # Writes JSON + summary results to /results (→ ./perf/results/ on the host).
+  # ---------------------------------------------------------------------------
+  k6:
+    profiles: ["perf"]
+    image: grafana/k6:latest
+    volumes:
+      - ./perf/tests:/scripts:ro
+      - ./perf/results:/results
+    environment:
+      BASE_URL: "http://gilmore:8080"
+      PERF_TEST: "${PERF_TEST:-mixed}"
+      K6_OUT: "json=/results/run-${PERF_TEST:-mixed}-latest.json"
+    # Run the chosen test and write a human-readable summary alongside.
+    command: >
+      run
+      --summary-export /results/summary-${PERF_TEST:-mixed}-latest.json
+      --out json=/results/run-${PERF_TEST:-mixed}-latest.json
+      /scripts/${PERF_TEST:-mixed}.js
+    depends_on:
+      gilmore:
+        condition: service_healthy
+
+  # ---------------------------------------------------------------------------
+  # Pyroscope continuous profiling server (optional — --profile profiler)
+  # UI available at http://localhost:4040 after the test run.
+  # The gilmore binary is profiled via the pyroscope-rs SDK pull mode:
+  # Pyroscope polls /debug/pprof/profile on the gateway.
+  # ---------------------------------------------------------------------------
+  pyroscope:
+    profiles: ["profiler"]
+    image: grafana/pyroscope:latest
+    ports:
+      - "4040:4040"
+    volumes:
+      - ./perf/pyroscope:/etc/pyroscope:ro
+      - pyroscope-data:/var/lib/pyroscope
+    command: ["server", "--config.file=/etc/pyroscope/config.yaml"]
+
+  # ---------------------------------------------------------------------------
+  # pprof sidecar — exposes a pprof HTTP endpoint by scraping the gateway's
+  # /metrics (Prometheus) and converting to pprof format, then forwarding to
+  # Pyroscope.  Uses the grafana/phlare-agent image which supports pull-mode
+  # scraping from any HTTP target.
+  # ---------------------------------------------------------------------------
+  pprof-agent:
+    profiles: ["profiler"]
+    image: grafana/alloy:latest
+    volumes:
+      - ./perf/alloy:/etc/alloy:ro
+    environment:
+      PYROSCOPE_URL: "http://pyroscope:4040"
+      GATEWAY_URL: "http://gilmore:8080"
+    command: ["run", "--stability.level=experimental", "/etc/alloy/config.alloy"]
+    depends_on:
+      - pyroscope
+      - gilmore
+
+volumes:
+  pyroscope-data:

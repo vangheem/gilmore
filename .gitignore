@@ -1,1 +1,6 @@
 /target
+
+# Performance test results (JSON output files from k6 runs)
+/perf/results/*.json
+/perf/results/run-*
+/perf/results/summary-*
