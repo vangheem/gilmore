@@ -25,7 +25,7 @@ mod middleware;
 mod observability;
 mod proxy;
 
-use auth::{AuthState, JwksValidator, JwtValidator, middleware::auth_middleware};
+use auth::{AuthState, ExternalHttpValidator, GrpcExternalValidator, JwksValidator, JwtValidator, middleware::auth_middleware};
 use composition::CompositionEngine;
 use config::{GatewayConfig, RouteAuthPolicy};
 use federated::{FederatedEngine, SharedFederatedEngine};
@@ -157,6 +157,27 @@ async fn main() -> anyhow::Result<()> {
     let auth_state = Arc::new(AuthState {
         jwt_validator,
         jwks_validator,
+        external_http_validator: if let Some(ext_cfg) =
+            cfg.auth.as_ref().and_then(|a| a.external_http.as_ref())
+        {
+            info!(url = %ext_cfg.url, "initialising external HTTP auth validator");
+            let v = ExternalHttpValidator::from_config(ext_cfg)
+                .context("failed to initialise external HTTP auth validator")?;
+            Some(Arc::new(v))
+        } else {
+            None
+        },
+        external_grpc_validator: if let Some(grpc_cfg) =
+            cfg.auth.as_ref().and_then(|a| a.external_grpc.as_ref())
+        {
+            info!(endpoint = %grpc_cfg.endpoint, "initialising external gRPC auth validator");
+            let v = GrpcExternalValidator::connect(grpc_cfg)
+                .await
+                .context("failed to initialise external gRPC auth validator")?;
+            Some(Arc::new(v))
+        } else {
+            None
+        },
     });
 
     // ── Composition engine ───────────────────────────────────────────────────

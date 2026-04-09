@@ -5,7 +5,17 @@
 # ── Build stage ──────────────────────────────────────────────────────────────
 FROM rust:1.88-slim AS builder
 
+# Install protoc (required by tonic_build in build.rs).
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    protobuf-compiler \
+  && rm -rf /var/lib/apt/lists/*
+
 WORKDIR /build
+
+# Copy build script and proto definitions first so the dependency pre-cache
+# step can run tonic_build and generate the protobuf client code.
+COPY build.rs ./
+COPY proto ./proto
 
 # Cache dependency compilation separately from application source.
 COPY Cargo.toml Cargo.lock ./

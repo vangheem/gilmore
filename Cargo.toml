@@ -27,6 +27,10 @@ serde_yaml = "0.9"
 jsonwebtoken = "9"
 oauth2 = "4"
 
+# gRPC (external auth provider)
+tonic = "0.12"
+prost = "0.13"
+
 # Config
 config = "0.14"
 
@@ -51,9 +55,13 @@ chrono = { version = "0.4", features = ["serde"] }
 dashmap = "6"
 bytes = "1"
 futures = "0.3"
+async-stream = "0.3"
 http = "1"
 url = "2"
 
 [dev-dependencies]
 tokio-test = "0.4"
 axum-test = "20"
+
+[build-dependencies]
+tonic-build = "0.12"

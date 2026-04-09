@@ -113,10 +113,17 @@ header "Starting gilmore performance stack"
 info "Profiles: $PROFILES"
 [[ -n "$BUILD_FLAG" ]] && info "Building images..."
 
+# Start all services except k6 (which we invoke per-suite below).
+# We list the services explicitly so k6 is not started yet.
+INFRA_SERVICES="users-service reviews-service products-service gilmore"
+if [[ "$WITH_PROFILER" == true ]]; then
+  INFRA_SERVICES="$INFRA_SERVICES pyroscope pprof-agent"
+fi
+
 # shellcheck disable=SC2086
 docker compose $BASE_COMPOSE $PROFILES up $BUILD_FLAG -d \
   --remove-orphans \
-  --scale k6=0   # start everything except k6 (we run k6 per-suite below)
+  $INFRA_SERVICES
 
 STACK_STARTED=true
 
@@ -165,7 +172,7 @@ run_suite() {
 
   # shellcheck disable=SC2086
   PERF_TEST="$suite" docker compose $BASE_COMPOSE $PROFILES \
-    run --rm \
+    run --rm --no-deps \
     -e BASE_URL="http://gilmore:8080" \
     -e PERF_TEST="$suite" \
     -e K6_OUT="json=/results/run-${suite}-${timestamp}.json" \
@@ -203,22 +210,26 @@ fi
 # ── Print results summary ──────────────────────────────────────────────────────
 header "Results Summary"
 
-# Pretty-print any summary JSON files written in this run
+# Pretty-print summary JSON files written in this run.
+# Only match real timestamped files (not symlinks): summary-<suite>-<YYYYMMDDTHHMMSS>.json
 shopt -s nullglob
-summary_files=("$RESULTS_DIR"/summary-*-*.json)
-if [[ ${#summary_files[@]} -gt 0 ]]; then
-  # Show only the most recently created summary files
-  latest_summaries=$(ls -t "$RESULTS_DIR"/summary-*-*.json 2>/dev/null | head -3)
-  for f in $latest_summaries; do
-    suite_name=$(basename "$f" | sed 's/summary-\(.*\)-[0-9T]*.json/\1/')
-    printf "\n${BOLD}Suite: %s${RESET}\n" "$suite_name"
-    if command -v python3 >/dev/null 2>&1; then
-      python3 "$(dirname "$0")/summarize-perf.py" "$f" 2>/dev/null || cat "$f"
-    else
-      cat "$f"
-    fi
-  done
-fi
+# List real files only (not symlinks), sorted newest first, max 3
+latest_summaries=()
+while IFS= read -r f; do
+  [[ -L "$f" ]] && continue   # skip symlinks
+  latest_summaries+=("$f")
+  [[ ${#latest_summaries[@]} -ge 3 ]] && break
+done < <(ls -t "$RESULTS_DIR"/summary-*-[0-9]*.json 2>/dev/null)
+
+for f in "${latest_summaries[@]}"; do
+  suite_name=$(basename "$f" | sed 's/summary-\(.*\)-[0-9T]*\.json/\1/')
+  printf "\n${BOLD}Suite: %s${RESET}\n" "$suite_name"
+  if command -v python3 >/dev/null 2>&1; then
+    python3 "$(dirname "$0")/summarize-perf.py" "$f" 2>/dev/null || cat "$f"
+  else
+    cat "$f"
+  fi
+done
 
 printf "\n"
 info "All result files saved to: $RESULTS_DIR"

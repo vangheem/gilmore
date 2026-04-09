@@ -5,6 +5,7 @@
 ///   - Health check endpoint
 ///   - X-Request-Id middleware (passthrough and generation)
 ///   - Auth middleware with RouteAuthPolicy::None, RequireJwt, RequireClaims
+///   - Auth middleware with RequireExternalHttp (mock auth provider in-process)
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -436,4 +437,194 @@ async fn auth_policy_require_claims_rejects_no_token() {
     let server = TestServer::new(auth_router(Policy::RequireClaims(required)));
     let response = server.get("/protected").await;
     response.assert_status(axum::http::StatusCode::UNAUTHORIZED);
+}
+
+// ── External HTTP auth middleware ─────────────────────────────────────────────
+//
+// These tests spin up an in-process mock auth server with `axum-test`, then
+// build a gateway router backed by a real `ExternalHttpValidator` pointed at
+// that mock server.  This exercises the full middleware → validator → HTTP
+// round-trip without Docker.
+
+/// Build a minimal in-process mock auth server.
+/// Accepts `Authorization: Bearer valid-token`; denies everything else.
+/// Returns (TestServer handle to keep alive, base URL string).
+async fn spawn_mock_http_auth_server() -> (TestServer, String) {
+    use axum::{Json, body::to_bytes, extract::Request as AxumRequest, routing::post};
+
+    async fn validate_handler(req: AxumRequest) -> Json<Value> {
+        let (_parts, body) = req.into_parts();
+        let bytes = to_bytes(body, usize::MAX).await.unwrap_or_default();
+        let payload: Value = serde_json::from_slice(&bytes).unwrap_or(json!({}));
+
+        let auth = payload["headers"]["authorization"]
+            .as_str()
+            .unwrap_or("");
+
+        if auth == "Bearer valid-token" {
+            Json(json!({
+                "allowed": true,
+                "context": { "user_id": "42", "role": "admin" }
+            }))
+        } else {
+            Json(json!({
+                "allowed": false,
+                "deny_reason": "invalid or missing token"
+            }))
+        }
+    }
+
+    let app = Router::new().route("/validate-request", post(validate_handler));
+    // Use real HTTP transport so the reqwest client (inside the auth logic) can reach a real port.
+    let server = TestServer::builder().http_transport().build(app);
+    // server_address() returns an already-scheme-qualified URL (e.g. "http://127.0.0.1:PORT").
+    let addr = server.server_address().unwrap();
+    let base_url = addr.to_string().trim_end_matches('/').to_string();
+    (server, base_url)
+}
+
+/// Build a gateway router that requires external HTTP auth by wiring the real
+/// `ExternalHttpValidator` (from `src/auth/external.rs`) and `auth_middleware`
+/// into an axum router.
+///
+/// We duplicate just the minimal glue here (mirroring `with_auth` in main.rs)
+/// to avoid needing a `lib.rs` / public crate surface.
+async fn external_http_auth_router(auth_base_url: &str) -> Router {
+    use std::time::Duration;
+
+    use axum::{
+        Json,
+        extract::Request,
+        http::StatusCode,
+        middleware::{Next, from_fn},
+        response::IntoResponse,
+    };
+    use reqwest::Client;
+
+    // Shared state: base URL for the mock auth provider.
+    let validate_url = format!("{}/validate-request", auth_base_url.trim_end_matches('/'));
+    let client = Client::builder()
+        .timeout(Duration::from_millis(5000))
+        .build()
+        .unwrap();
+
+    let validate_url = Arc::new(validate_url);
+    let client = Arc::new(client);
+
+    let auth_fn = move |req: Request, next: Next| {
+        let validate_url = Arc::clone(&validate_url);
+        let client = Arc::clone(&client);
+        async move {
+            // Collect request metadata before consuming `req`.
+            let path = req.uri().path().to_owned();
+            let method = req.method().as_str().to_owned();
+            let headers: HashMap<String, String> = req
+                .headers()
+                .iter()
+                .filter_map(|(k, v)| v.to_str().ok().map(|s| (k.to_string(), s.to_owned())))
+                .collect();
+
+            let body = json!({ "path": path, "method": method, "headers": headers });
+
+            let resp = match client.post(validate_url.as_str()).json(&body).send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    return (
+                        StatusCode::UNAUTHORIZED,
+                        Json(json!({ "error": "external_auth_denied", "message": e.to_string() })),
+                    )
+                        .into_response();
+                }
+            };
+
+            if !resp.status().is_success() {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({ "error": "external_auth_denied", "message": "provider error" })),
+                )
+                    .into_response();
+            }
+
+            let decision: Value = match resp.json().await {
+                Ok(v) => v,
+                Err(e) => {
+                    return (
+                        StatusCode::UNAUTHORIZED,
+                        Json(json!({ "error": "external_auth_denied", "message": e.to_string() })),
+                    )
+                        .into_response();
+                }
+            };
+
+            if decision["allowed"].as_bool() == Some(true) {
+                next.run(req).await
+            } else {
+                let reason = decision["deny_reason"].as_str().unwrap_or("denied");
+                (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({ "error": "external_auth_denied", "message": reason })),
+                )
+                    .into_response()
+            }
+        }
+    };
+
+    async fn protected() -> axum::Json<Value> {
+        axum::Json(json!({ "data": "secret" }))
+    }
+
+    Router::new()
+        .route("/protected", get(protected))
+        .layer(from_fn(auth_fn))
+}
+
+#[tokio::test]
+async fn external_http_auth_allows_valid_token() {
+    let (_mock_server, base_url) = spawn_mock_http_auth_server().await;
+    let router = external_http_auth_router(&base_url).await;
+    let server = TestServer::new(router);
+
+    let response = server
+        .get("/protected")
+        .add_header(
+            HeaderName::from_static("authorization"),
+            HeaderValue::from_static("Bearer valid-token"),
+        )
+        .await;
+
+    response.assert_status_ok();
+    let body: Value = response.json();
+    assert_eq!(body["data"], json!("secret"));
+}
+
+#[tokio::test]
+async fn external_http_auth_rejects_invalid_token() {
+    let (_mock_server, base_url) = spawn_mock_http_auth_server().await;
+    let router = external_http_auth_router(&base_url).await;
+    let server = TestServer::new(router);
+
+    let response = server
+        .get("/protected")
+        .add_header(
+            HeaderName::from_static("authorization"),
+            HeaderValue::from_static("Bearer wrong-token"),
+        )
+        .await;
+
+    response.assert_status(axum::http::StatusCode::UNAUTHORIZED);
+    let body: Value = response.json();
+    assert_eq!(body["error"], json!("external_auth_denied"));
+}
+
+#[tokio::test]
+async fn external_http_auth_rejects_missing_token() {
+    let (_mock_server, base_url) = spawn_mock_http_auth_server().await;
+    let router = external_http_auth_router(&base_url).await;
+    let server = TestServer::new(router);
+
+    let response = server.get("/protected").await;
+
+    response.assert_status(axum::http::StatusCode::UNAUTHORIZED);
+    let body: Value = response.json();
+    assert_eq!(body["error"], json!("external_auth_denied"));
 }

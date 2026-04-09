@@ -1,0 +1,56 @@
+# gilmore.docker-http-auth.yaml
+# Configuration for running gilmore with the external HTTP auth provider in Docker Compose.
+# Used by the `full-auth` Docker Compose profile for e2e tests.
+#
+#   docker compose --profile full-auth up --build
+#
+# Two explicit routes are defined so e2e tests can exercise the auth boundary:
+#   GET /auth-protected/* — requires the external HTTP auth provider to allow the request
+#   GET /open/*           — no auth required (passes through to users-service)
+
+listen: "0.0.0.0:8080"
+
+upstreams:
+  users-service:
+    url: "http://users-service:3001"
+    openapi_url: "http://users-service:3001/openapi.json"
+    timeout_ms: 5000
+
+  reviews-service:
+    url: "http://reviews-service:3002"
+    openapi_url: "http://reviews-service:3002/openapi.json"
+    timeout_ms: 5000
+
+  products-service:
+    url: "http://products-service:3003"
+    openapi_url: "http://products-service:3003/openapi.json"
+    timeout_ms: 5000
+
+# Protected proxy route — auth enforced by the external HTTP provider
+routes:
+  - name: protected-users
+    path: /auth-protected/{*path}
+    methods: []
+    upstream: users-service
+    auth: require_external_http
+
+# Federated routes remain open so the base federated e2e test still passes
+federated:
+  path_prefix: ""
+  auth: none
+
+auth:
+  external_http:
+    url: "http://http-auth-provider:4000"
+    timeout_ms: 5000
+
+observability:
+  log_level: "info"
+  log_format: "pretty"
+  metrics:
+    enabled: true
+    path: "/metrics"
+  tracing:
+    enabled: false
+    service_name: "gilmore"
+    otlp_endpoint: "http://otel-collector:4318/v1/traces"

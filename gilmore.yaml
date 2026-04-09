@@ -64,6 +64,28 @@ auth:
   #   issuer: "https://auth.example.com"        # expected `iss` claim; defaults to issuer_url
   #   cache_ttl_secs: 300                       # how long to cache public keys (default: 300)
 
+  # ---------------------------------------------------------------------------
+  # External HTTP auth provider
+  # The gateway POSTs { path, method, headers } to this URL and expects:
+  #   { allowed: true/false, deny_reason?: "...", context?: { key: value } }
+  # Context entries are forwarded to upstreams as X-Auth-Context-<Key> headers.
+  # See docker/example-auth-providers/http-auth-server.js for a Node.js example.
+  # ---------------------------------------------------------------------------
+  # external_http:
+  #   url: "http://localhost:4000/validate-request"
+  #   timeout_ms: 5000
+
+  # ---------------------------------------------------------------------------
+  # External gRPC auth provider (bidirectional streaming)
+  # The gateway opens a single long-lived ValidateStream RPC and multiplexes
+  # all auth checks over it using request_id correlation.
+  # See docker/example-auth-providers/grpc-auth-server.js for a Node.js example.
+  # See proto/auth.proto for the service + message definitions.
+  # ---------------------------------------------------------------------------
+  # external_grpc:
+  #   endpoint: "http://localhost:50051"
+  #   timeout_ms: 5000
+
 observability:
   log_level: "info"
   log_format: "pretty"

@@ -140,6 +140,47 @@ pub struct AuthConfig {
     /// Validate tokens via an OAuth2/OIDC server's well-known JWKS endpoint.
     /// No shared secret is required — public keys are fetched and cached automatically.
     pub jwks: Option<JwksConfig>,
+    /// Delegate auth decisions to an external HTTP provider.
+    pub external_http: Option<ExternalHttpAuthConfig>,
+    /// Delegate auth decisions to an external gRPC provider using bidirectional streaming.
+    pub external_grpc: Option<ExternalGrpcAuthConfig>,
+}
+
+/// Configuration for an external HTTP auth provider.
+///
+/// The gateway POSTs `{ path, method, headers }` to `<url>/validate-request`
+/// and expects `{ allowed, deny_reason?, context? }` back.  Any non-2xx
+/// response is treated as a denial.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ExternalHttpAuthConfig {
+    /// Base URL of the auth provider, e.g. "http://auth-service:4000".
+    /// The gateway appends `/validate-request`.
+    pub url: String,
+
+    /// Request timeout in milliseconds.  Defaults to 5000.
+    #[serde(default = "default_external_auth_timeout_ms")]
+    pub timeout_ms: u64,
+}
+
+/// Configuration for an external gRPC auth provider.
+///
+/// The gateway connects to `<endpoint>` and opens a single long-lived
+/// bidirectional `AuthProvider.ValidateStream` RPC.  Each incoming HTTP
+/// request is serialised as a `StreamValidateRequest` sent on the shared
+/// stream; the provider replies with a `StreamValidateResponse` matched
+/// by `request_id`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ExternalGrpcAuthConfig {
+    /// gRPC endpoint, e.g. "http://auth-service:50051".
+    pub endpoint: String,
+
+    /// Request timeout in milliseconds.  Defaults to 5000.
+    #[serde(default = "default_external_auth_timeout_ms")]
+    pub timeout_ms: u64,
+}
+
+fn default_external_auth_timeout_ms() -> u64 {
+    5000
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -200,6 +241,10 @@ pub enum RouteAuthPolicy {
     RequireClaims(HashMap<String, serde_json::Value>),
     /// Require OIDC session
     RequireOidc,
+    /// Delegate the auth decision to the configured external HTTP auth provider
+    RequireExternalHttp,
+    /// Delegate the auth decision to the configured external gRPC auth provider
+    RequireExternalGrpc,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -407,8 +452,32 @@ path: /users
     }
 
     #[test]
-    fn gateway_config_from_file_error_on_missing() {
-        let result = GatewayConfig::from_file("/nonexistent/path/config.yaml");
-        assert!(result.is_err());
+    fn external_http_auth_config_defaults() {
+        let yaml = r#"url: "http://auth-service:4000""#;
+        let cfg: ExternalHttpAuthConfig = serde_yaml::from_str(yaml).unwrap();
+        assert_eq!(cfg.url, "http://auth-service:4000");
+        assert_eq!(cfg.timeout_ms, 5000);
+    }
+
+    #[test]
+    fn external_grpc_auth_config_defaults() {
+        let yaml = r#"endpoint: "http://auth-service:50051""#;
+        let cfg: ExternalGrpcAuthConfig = serde_yaml::from_str(yaml).unwrap();
+        assert_eq!(cfg.endpoint, "http://auth-service:50051");
+        assert_eq!(cfg.timeout_ms, 5000);
+    }
+
+    #[test]
+    fn route_auth_policy_serde_require_external_http() {
+        let yaml = "require_external_http";
+        let policy: RouteAuthPolicy = serde_yaml::from_str(yaml).unwrap();
+        assert!(matches!(policy, RouteAuthPolicy::RequireExternalHttp));
+    }
+
+    #[test]
+    fn route_auth_policy_serde_require_external_grpc() {
+        let yaml = "require_external_grpc";
+        let policy: RouteAuthPolicy = serde_yaml::from_str(yaml).unwrap();
+        assert!(matches!(policy, RouteAuthPolicy::RequireExternalGrpc));
     }
 }

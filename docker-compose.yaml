@@ -6,6 +6,10 @@
 #   - reviews-service  (port 3002) — extends User with reviews; Product foreign-key
 #   - products-service (port 3003) — owns Product schema (id, name)
 #
+# External auth provider examples (started with --profile auth):
+#   - http-auth-provider  (port 4000) — example HTTP auth provider
+#   - grpc-auth-provider  (port 50051) — example gRPC auth provider
+#
 # Usage (mock upstreams only — run gilmore locally):
 #   docker compose up
 #   # then in another terminal:
@@ -14,6 +18,9 @@
 # Usage (full stack — gilmore + upstreams all in Docker):
 #   docker compose --profile full up
 #   # gateway is exposed on http://localhost:8080
+#
+# Usage (full stack + external auth providers):
+#   docker compose --profile full --profile auth up
 
 services:
   # ---------------------------------------------------------------------------
@@ -68,6 +75,45 @@ services:
       retries: 5
 
   # ---------------------------------------------------------------------------
+  # Example external auth providers (profile: auth)
+  # ---------------------------------------------------------------------------
+  http-auth-provider:
+    profiles: ["auth", "full-auth"]
+    image: node:22-alpine
+    working_dir: /app
+    volumes:
+      - ./docker/example-auth-providers:/app:ro
+    command: sh -c "npm install --prefer-offline 2>/dev/null; node http-auth-server.js"
+    environment:
+      PORT: "4000"
+    ports:
+      - "4000:4000"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:4000/health || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  grpc-auth-provider:
+    profiles: ["auth", "full-auth"]
+    image: node:22-alpine
+    working_dir: /app
+    volumes:
+      - ./docker/example-auth-providers:/app:ro
+      - ./proto:/proto:ro
+    command: sh -c "npm install --prefer-offline 2>/dev/null; node grpc-auth-server.js"
+    environment:
+      GRPC_PORT: "50051"
+    ports:
+      - "50051:50051"
+    healthcheck:
+      # gRPC has no HTTP health endpoint; check that the port is open
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 50051 || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # ---------------------------------------------------------------------------
   # gilmore gateway (only started with --profile full)
   # ---------------------------------------------------------------------------
   gilmore:
@@ -87,4 +133,26 @@ services:
       reviews-service:
         condition: service_healthy
       products-service:
+        condition: service_healthy
+
+  # gilmore with external HTTP auth (profile: full-auth)
+  gilmore-with-http-auth:
+    profiles: ["full-auth"]
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    volumes:
+      - ./gilmore.docker-http-auth.yaml:/app/gilmore.yaml:ro
+    environment:
+      GILMORE_CONFIG: /app/gilmore.yaml
+    ports:
+      - "8080:8080"
+    depends_on:
+      users-service:
+        condition: service_healthy
+      reviews-service:
+        condition: service_healthy
+      products-service:
+        condition: service_healthy
+      http-auth-provider:
         condition: service_healthy

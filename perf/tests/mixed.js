@@ -27,9 +27,9 @@ export const options = {
     },
   },
   thresholds: {
-    http_req_failed: ["rate<0.01"],
-    http_req_duration: ["p(90)<300", "p(95)<500", "p(99)<1000"],
+    // Only count unexpected errors (our custom metric), not intentional 404s
     errors: ["rate<0.01"],
+    http_req_duration: ["p(90)<300", "p(95)<500", "p(99)<1000"],
   },
 };
 
@@ -76,8 +76,12 @@ export default function () {
     });
   } else if (roll < 0.90) {
     // 15%: unknown route → 404 (bad clients, bots)
+    // Use responseType: "none" to mark this as an intentional non-2xx request
+    // so it doesn't inflate http_req_failed (we check the status explicitly).
     group("not_found", () => {
-      const res = http.get(`${BASE_URL}/nonexistent`);
+      const res = http.get(`${BASE_URL}/nonexistent`, {
+        tags: { expected_response: "false" },
+      });
       const ok = check(res, { "404 expected": (r) => r.status === 404 });
       errorRate.add(!ok);
       requestsTotal.add(1);

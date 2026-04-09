@@ -1,5 +1,6 @@
-use super::{AuthError, JwksValidator, JwtValidator};
-use crate::config::RouteAuthPolicy;
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use axum::{
     Json,
     extract::Request,
@@ -8,7 +9,13 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use serde_json::json;
-use std::sync::Arc;
+
+use super::{AuthError, ExternalHttpValidator, GrpcExternalValidator, JwksValidator, JwtValidator};
+use crate::config::RouteAuthPolicy;
+
+// ---------------------------------------------------------------------------
+// AuthState
+// ---------------------------------------------------------------------------
 
 /// Shared auth state injected into the middleware.
 #[derive(Clone)]
@@ -18,7 +25,16 @@ pub struct AuthState {
     /// Validates tokens using public keys fetched from an OAuth2 JWKS endpoint.
     /// Takes precedence over `jwt_validator` when both are configured.
     pub jwks_validator: Option<Arc<JwksValidator>>,
+    /// Delegates auth decisions to an external HTTP service.
+    pub external_http_validator: Option<Arc<ExternalHttpValidator>>,
+    /// Delegates auth decisions to an external gRPC service via a shared
+    /// bidirectional stream.
+    pub external_grpc_validator: Option<Arc<GrpcExternalValidator>>,
 }
+
+// ---------------------------------------------------------------------------
+// Middleware
+// ---------------------------------------------------------------------------
 
 /// Axum middleware that enforces a [`RouteAuthPolicy`].
 pub async fn auth_middleware(
@@ -27,17 +43,41 @@ pub async fn auth_middleware(
     req: Request,
     next: Next,
 ) -> Response {
-    // Extract the Authorization header value before any await points so we
-    // don't hold a reference to `req` across the async boundary (Request<Body>
-    // is not Sync, which would prevent the future from being Send).
+    // Extract the Authorization header value and request metadata before any
+    // await points so we don't hold a reference to `req` across the async
+    // boundary (Request<Body> is not Sync).
     let auth_header: Option<String> = req
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_owned());
 
-    match enforce_policy(&policy, &state, auth_header).await {
-        Ok(()) => next.run(req).await,
+    let path = req.uri().path().to_owned();
+    let method = req.method().as_str().to_owned();
+
+    // Collect headers as a plain HashMap for forwarding to external validators.
+    let headers: HashMap<String, String> = req
+        .headers()
+        .iter()
+        .filter_map(|(k, v)| v.to_str().ok().map(|s| (k.to_string(), s.to_owned())))
+        .collect();
+
+    match enforce_policy(&policy, &state, auth_header, &path, &method, &headers).await {
+        Ok(ctx) => {
+            // Inject any context the external provider returned as request
+            // extension headers so upstream handlers / upstreams can read them.
+            let mut req = req;
+            for (k, v) in &ctx {
+                let header_name = format!("x-auth-context-{}", k.to_lowercase());
+                if let (Ok(name), Ok(value)) = (
+                    header::HeaderName::from_bytes(header_name.as_bytes()),
+                    header::HeaderValue::from_str(v),
+                ) {
+                    req.headers_mut().insert(name, value);
+                }
+            }
+            next.run(req).await
+        }
         Err(err) => auth_error_response(err),
     }
 }
@@ -46,9 +86,12 @@ async fn enforce_policy(
     policy: &RouteAuthPolicy,
     state: &AuthState,
     auth_header: Option<String>,
-) -> Result<(), AuthError> {
+    path: &str,
+    method: &str,
+    headers: &HashMap<String, String>,
+) -> Result<HashMap<String, String>, AuthError> {
     match policy {
-        RouteAuthPolicy::None => Ok(()),
+        RouteAuthPolicy::None => Ok(HashMap::new()),
 
         RouteAuthPolicy::RequireJwt | RouteAuthPolicy::RequireClaims(_) => {
             let header_val = auth_header.ok_or(AuthError::MissingHeader)?;
@@ -79,7 +122,7 @@ async fn enforce_policy(
                 }
             }
 
-            Ok(())
+            Ok(HashMap::new())
         }
 
         RouteAuthPolicy::RequireOidc => {
@@ -87,6 +130,26 @@ async fn enforce_policy(
             Err(AuthError::Oidc(
                 "OIDC session validation not yet implemented".to_string(),
             ))
+        }
+
+        RouteAuthPolicy::RequireExternalHttp => {
+            let validator = state.external_http_validator.as_ref().ok_or_else(|| {
+                AuthError::ExternalProvider(
+                    "require_external_http policy set but no external_http auth provider configured"
+                        .to_string(),
+                )
+            })?;
+            validator.validate(path, method, headers).await
+        }
+
+        RouteAuthPolicy::RequireExternalGrpc => {
+            let validator = state.external_grpc_validator.as_ref().ok_or_else(|| {
+                AuthError::ExternalProvider(
+                    "require_external_grpc policy set but no external_grpc auth provider configured"
+                        .to_string(),
+                )
+            })?;
+            validator.validate(path, method, headers).await
         }
     }
 }
@@ -99,6 +162,7 @@ fn auth_error_response(err: AuthError) -> Response {
         AuthError::TokenValidation(_) => (StatusCode::UNAUTHORIZED, "invalid_token"),
         AuthError::InsufficientClaims(_) => (StatusCode::FORBIDDEN, "forbidden"),
         AuthError::Oidc(_) => (StatusCode::UNAUTHORIZED, "oidc_error"),
+        AuthError::ExternalProvider(_) => (StatusCode::UNAUTHORIZED, "external_auth_denied"),
     };
 
     (
@@ -107,6 +171,10 @@ fn auth_error_response(err: AuthError) -> Response {
     )
         .into_response()
 }
+
+// ---------------------------------------------------------------------------
+// Tower layer wrapper
+// ---------------------------------------------------------------------------
 
 /// Tower layer wrapper so the middleware can be composed with axum routers.
 #[derive(Clone)]

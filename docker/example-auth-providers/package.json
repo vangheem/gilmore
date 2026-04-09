@@ -1,0 +1,14 @@
+{
+  "name": "gilmore-example-auth-providers",
+  "version": "1.0.0",
+  "description": "Example external auth provider servers for Gilmore gateway",
+  "private": true,
+  "scripts": {
+    "http": "node http-auth-server.js",
+    "grpc": "node grpc-auth-server.js"
+  },
+  "dependencies": {
+    "@grpc/grpc-js": "^1.10.0",
+    "@grpc/proto-loader": "^0.7.0"
+  }
+}

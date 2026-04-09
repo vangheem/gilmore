@@ -52,7 +52,8 @@ services:
       products-service:
         condition: service_healthy
     healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/health || exit 1"]
+      # debian:bookworm-slim has bash but not wget/curl; use /dev/tcp for the check.
+      test: ["CMD-SHELL", "bash -c 'echo -e \"GET /health HTTP/1.0\\r\\nHost: 127.0.0.1\\r\\n\\r\\n\" > /dev/tcp/127.0.0.1/8080' 2>/dev/null || exit 1"]
       interval: 5s
       timeout: 3s
       retries: 12

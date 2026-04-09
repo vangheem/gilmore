@@ -1,0 +1,99 @@
+syntax = "proto3";
+
+package gilmore.auth.v1;
+
+// ---------------------------------------------------------------------------
+// External Auth Provider Protocol
+//
+// Gilmore forwards incoming request metadata to an external auth provider
+// which decides whether the request is allowed.
+//
+// Both transports share the same request/response message shapes:
+//
+//   ValidateRequest  — path, method, and headers extracted from the
+//                      incoming HTTP request.
+//   ValidateResponse — allowed/denied decision, optional denial reason,
+//                      and optional context claims the gateway may forward
+//                      to upstream services.
+// ---------------------------------------------------------------------------
+
+// Request metadata forwarded to the external auth provider.
+message ValidateRequest {
+    // HTTP path of the incoming request, e.g. "/users/42"
+    string path = 1;
+
+    // HTTP method, e.g. "GET", "POST"
+    string method = 2;
+
+    // HTTP headers from the incoming request (multi-value headers are
+    // represented as repeated entries with the same key).
+    map<string, string> headers = 3;
+}
+
+// Decision returned by the external auth provider.
+message ValidateResponse {
+    // Whether the request is allowed to proceed.
+    bool allowed = 1;
+
+    // Human-readable denial reason (only meaningful when allowed = false).
+    // The gateway surfaces this in the 401/403 error body.
+    string deny_reason = 2;
+
+    // Arbitrary key/value pairs the auth provider wants to attach to the
+    // request context.  The gateway forwards these as
+    // X-Auth-Context-<Key>: <Value> headers to upstream services.
+    map<string, string> context = 3;
+}
+
+// ---------------------------------------------------------------------------
+// HTTP transport
+//
+// The gateway makes a POST request to:
+//   POST <base_url>/validate-request
+//   Content-Type: application/json
+//   Body: { "path": "...", "method": "...", "headers": { ... } }
+//
+// Expected response (200 OK):
+//   { "allowed": true/false, "deny_reason": "...", "context": { ... } }
+//
+// Any non-2xx response is treated as a denial with reason "auth provider error".
+// ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// gRPC transport
+//
+// The gateway opens a single bidirectional-streaming RPC to the auth provider.
+// Each incoming HTTP request maps to one ValidateRequest message sent on the
+// stream; the provider replies with a ValidateResponse in the same order.
+//
+// The stream is kept alive for the lifetime of the gateway process and shared
+// across all concurrent requests, giving much lower latency than one RPC per
+// request.  The gateway serialises concurrent requests through a channel and
+// matches responses by a monotonically-increasing request_id embedded in a
+// wrapper message.
+// ---------------------------------------------------------------------------
+
+// Wrapper around ValidateRequest that carries a monotonic ID so the gateway
+// can correlate responses to in-flight requests on the shared stream.
+message StreamValidateRequest {
+    // Monotonically increasing ID assigned by the gateway.
+    uint64 request_id = 1;
+    ValidateRequest request = 2;
+}
+
+// Wrapper around ValidateResponse that echoes the request_id.
+message StreamValidateResponse {
+    uint64 request_id = 1;
+    ValidateResponse response = 2;
+}
+
+// Auth service — only the gRPC transport uses this service definition.
+// The HTTP transport is a plain REST endpoint (no service definition needed).
+service AuthProvider {
+    // Bidirectional-streaming validation.  The gateway sends one
+    // StreamValidateRequest per incoming HTTP request and expects one
+    // StreamValidateResponse in reply (order is not guaranteed; the gateway
+    // matches by request_id).
+    rpc ValidateStream(stream StreamValidateRequest)
+        returns (stream StreamValidateResponse);
+}
